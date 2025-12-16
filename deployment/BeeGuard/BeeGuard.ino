@@ -1,42 +1,59 @@
-/*
-  BeeGuard - Step 2 (LOCKED): PDM mic -> preprocess -> Edge Impulse inference (FLOAT model)
-
-  Board: DFRobot ESP32-S3 AI (PDM mic)
-    PDM_CLK  -> GPIO38
-    PDM_DATA -> GPIO39
-
-  Notes:
-  - Uses DFRobot/ESP32 core ESP_I2S wrapper recordWAV() (reliable for this board)
-  - WAV header (44 bytes) is skipped
-  - The returned PCM appears biased / unsigned-like (all positive), so we:
-      1) interpret samples as uint16_t
-      2) subtract mean (DC removal)
-      3) apply gain to reach target peak
-  - Runs run_classifier() on a full 2s window (32000 samples @ 16 kHz)
-*/
-
 #include <Arduino.h>
 #include "ESP_I2S.h"
 #include <BeeGuard_inferencing.h>
 
-// -------------------- Mic pins (DFRobot ESP32-S3 AI) --------------------
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include "secrets.h"
+
 #define SAMPLE_RATE       (16000)
 #define PDM_CLK_PIN       (GPIO_NUM_38)
 #define PDM_DATA_PIN      (GPIO_NUM_39)
 
-// -------------------- Recording / EI window --------------------
 #define REC_TIME_SEC      (2)
 #define WAV_HEADER_BYTES  (44)
-#define EI_WINDOW_SAMPLES (EI_CLASSIFIER_RAW_SAMPLE_COUNT)  // expected 32000 for 2s@16k
+#define EI_WINDOW_SAMPLES (EI_CLASSIFIER_RAW_SAMPLE_COUNT)
 
-// -------------------- Preprocess parameters --------------------
-static const int   TARGET_PEAK = 12000;   // target max abs amplitude after normalization
-static const float MAX_GAIN    = 60.0f;   // clamp gain to avoid crazy amplification
+// Preprocess params
+static const int   TARGET_PEAK = 12000;
+static const float MAX_GAIN    = 60.0f;
+
+// ---------- Step 3 params (tune later) ----------
+static const float RMS_MIN_GATE        = 0.010f;  // below this = ignore window
+static const float ZCR_MIN_GATE        = 0.015f;  // below this = likely not "buzz-like"
+static const float STRESS_THRESH       = 0.75f;   // stress probability to count as stress
+static const int   VOTE_M              = 5;       // window history size
+static const int   VOTE_N              = 3;       // require N of M stress hits
+static const uint32_t ALERT_COOLDOWN_MS = 60000;  // 60s cooldown
+// -----------------------------------------------
+
+// =========================
+// MQTT / HiveMQ (Step 4)
+// =========================
+static const char* MQTT_HOST = "broker.hivemq.com";
+static const uint16_t MQTT_PORT = 1883;
+
+// Short topics (as requested)
+static const char* TOPIC_TEL   = "bg/tel";
+static const char* TOPIC_ALERT = "bg/alert";
+static const char* TOPIC_STAT  = "bg/stat";
+
+// =========================
 
 I2SClass i2s;
 static int16_t ei_buffer[EI_WINDOW_SAMPLES];
 
-// -------------------- EI callback --------------------
+// voting history
+static bool stress_hist[VOTE_M] = {false};
+static int  hist_pos = 0;
+static uint32_t last_alert_ms = 0;
+
+// ---- MQTT objects ----
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+String mqttClientId;
+
+// ---- EI callback ----
 int ei_get_data(size_t offset, size_t length, float *out_ptr) {
   for (size_t i = 0; i < length; i++) {
     out_ptr[i] = (float)ei_buffer[offset + i] / 32768.0f;
@@ -44,57 +61,13 @@ int ei_get_data(size_t offset, size_t length, float *out_ptr) {
   return 0;
 }
 
-// -------------------- Debug stats --------------------
-static void print_stats_u16(const char *tag, const uint16_t *x, size_t n) {
-  uint16_t mn = 65535, mx = 0;
-  uint32_t mean_acc = 0;
-  for (size_t i = 0; i < n; i++) {
-    uint16_t v = x[i];
-    if (v < mn) mn = v;
-    if (v > mx) mx = v;
-    mean_acc += v;
-  }
-  float mean = (float)mean_acc / (float)n;
-
-  Serial.print(tag);
-  Serial.print(" min="); Serial.print(mn);
-  Serial.print(" max="); Serial.print(mx);
-  Serial.print(" mean="); Serial.println(mean, 2);
-}
-
-static void print_stats_i16(const char *tag, const int16_t *x, size_t n) {
-  int16_t mn = 32767, mx = -32768;
-  int32_t mean_acc = 0;
-  double rms_acc = 0.0;
-
-  for (size_t i = 0; i < n; i++) {
-    int16_t v = x[i];
-    if (v < mn) mn = v;
-    if (v > mx) mx = v;
-    mean_acc += v;
-    double f = (double)v / 32768.0;
-    rms_acc += f * f;
-  }
-
-  float mean = (float)mean_acc / (float)n;
-  float rms  = (float)sqrt(rms_acc / (double)n);
-
-  Serial.print(tag);
-  Serial.print(" min="); Serial.print(mn);
-  Serial.print(" max="); Serial.print(mx);
-  Serial.print(" mean="); Serial.print(mean, 2);
-  Serial.print(" rms="); Serial.println(rms, 4);
-}
-
-// -------------------- Preprocess: uint16 -> centered signed int16 + gain --------------------
+// ---- preprocess: uint16 -> centered signed int16 + gain ----
 static void preprocess_window_from_u16(const uint16_t *in_u16, int16_t *out_i16, size_t n,
                                        int target_peak, float max_gain) {
-  // 1) mean of unsigned-looking signal
   uint32_t acc = 0;
   for (size_t i = 0; i < n; i++) acc += in_u16[i];
   float mean = (float)acc / (float)n;
 
-  // 2) find peak after centering
   float peak = 0.0f;
   for (size_t i = 0; i < n; i++) {
     float v = (float)in_u16[i] - mean;
@@ -103,17 +76,14 @@ static void preprocess_window_from_u16(const uint16_t *in_u16, int16_t *out_i16,
   }
 
   if (peak < 1.0f) {
-    // basically constant / silence
     for (size_t i = 0; i < n; i++) out_i16[i] = 0;
     return;
   }
 
-  // 3) gain
   float gain = (float)target_peak / peak;
   if (gain > max_gain) gain = max_gain;
   if (gain < 1.0f) gain = 1.0f;
 
-  // 4) apply
   for (size_t i = 0; i < n; i++) {
     float v = ((float)in_u16[i] - mean) * gain;
     if (v > 32767.0f) v = 32767.0f;
@@ -122,96 +92,235 @@ static void preprocess_window_from_u16(const uint16_t *in_u16, int16_t *out_i16,
   }
 }
 
+// ---- gate features: RMS + ZCR ----
+static float compute_rms(const int16_t *x, size_t n) {
+  double acc = 0.0;
+  for (size_t i = 0; i < n; i++) {
+    double f = (double)x[i] / 32768.0;
+    acc += f * f;
+  }
+  return (float)sqrt(acc / (double)n);
+}
+
+static float compute_zcr(const int16_t *x, size_t n) {
+  if (n < 2) return 0.0f;
+  int zc = 0;
+  for (size_t i = 1; i < n; i++) {
+    if ((x[i-1] >= 0 && x[i] < 0) || (x[i-1] < 0 && x[i] >= 0)) zc++;
+  }
+  return (float)zc / (float)n;
+}
+
+static bool hive_present_gate(const int16_t *x, size_t n, float &rms_out, float &zcr_out) {
+  rms_out = compute_rms(x, n);
+  zcr_out = compute_zcr(x, n);
+
+  if (rms_out < RMS_MIN_GATE) return false;
+  if (zcr_out < ZCR_MIN_GATE) return false;
+
+  return true;
+}
+
+// ---- voting/debounce ----
+static void push_vote(bool stress_hit) {
+  stress_hist[hist_pos] = stress_hit;
+  hist_pos = (hist_pos + 1) % VOTE_M;
+}
+
+static int count_stress_votes() {
+  int c = 0;
+  for (int i = 0; i < VOTE_M; i++) if (stress_hist[i]) c++;
+  return c;
+}
+
+// =========================
+// Wi-Fi + MQTT helpers
+// =========================
+static void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  Serial.print("Connecting WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(400);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  Serial.print("WiFi OK, IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+static void connectMQTT() {
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+
+  // Unique-ish client id from MAC
+  uint64_t mac = ESP.getEfuseMac();
+  mqttClientId = "BG-" + String((uint32_t)(mac >> 32), HEX) + String((uint32_t)mac, HEX);
+
+  // Last Will (optional but useful): mark offline if device drops
+  mqtt.connect(mqttClientId.c_str(), nullptr, nullptr, TOPIC_STAT, 0, true, "offline");
+
+  Serial.print("Connecting MQTT ");
+  Serial.print(MQTT_HOST);
+  Serial.print(":");
+  Serial.println(MQTT_PORT);
+
+  while (!mqtt.connected()) {
+    if (mqtt.connect(mqttClientId.c_str(), nullptr, nullptr, TOPIC_STAT, 0, true, "offline")) {
+      Serial.println("MQTT OK ✅");
+      mqtt.publish(TOPIC_STAT, "online", true); // retained
+    } else {
+      Serial.print("MQTT fail, rc=");
+      Serial.print(mqtt.state());
+      Serial.println(" retry in 2s...");
+      delay(2000);
+    }
+  }
+}
+
+static void mqttEnsureConnected() {
+  if (WiFi.status() != WL_CONNECTED) connectWiFi();
+  if (!mqtt.connected()) connectMQTT();
+  mqtt.loop();
+}
+
+// Telemetry JSON (compact)
+static void mqttPublishTelemetry(float rms, float zcr, float p_normal, float p_stress, int votes, bool hive_ok) {
+  char payload[256];
+  snprintf(payload, sizeof(payload),
+           "{\"id\":\"%s\",\"r\":%.4f,\"z\":%.4f,\"hn\":%s,\"pn\":%.3f,\"ps\":%.3f,\"v\":%d}",
+           mqttClientId.c_str(),
+           rms, zcr,
+           hive_ok ? "true" : "false",
+           p_normal, p_stress,
+           votes);
+
+  mqtt.publish(TOPIC_TEL, payload);
+}
+
+// Alert JSON
+static void mqttPublishAlert(float rms, float zcr, float p_stress, int votes) {
+  char payload[256];
+  snprintf(payload, sizeof(payload),
+           "{\"id\":\"%s\",\"alert\":true,\"r\":%.4f,\"z\":%.4f,\"ps\":%.3f,\"v\":%d}",
+           mqttClientId.c_str(),
+           rms, zcr, p_stress, votes);
+
+  mqtt.publish(TOPIC_ALERT, payload);
+}
+
+// =========================
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
 
-  Serial.println("BeeGuard - Step 2 (LOCKED): PDM mic -> EI inference (FLOAT model)");
-  Serial.print("EI_CLASSIFIER_FREQUENCY: ");
-  Serial.println(EI_CLASSIFIER_FREQUENCY);
-  Serial.print("EI_WINDOW_SAMPLES: ");
-  Serial.println(EI_WINDOW_SAMPLES);
-  Serial.print("Labels: ");
-  Serial.println(EI_CLASSIFIER_LABEL_COUNT);
+  Serial.println("BeeGuard - Step 3 (Gate + Debounce + Cooldown) + Step 4 (MQTT HiveMQ)");
+  Serial.print("EI freq: "); Serial.println(EI_CLASSIFIER_FREQUENCY);
+  Serial.print("EI samples: "); Serial.println(EI_WINDOW_SAMPLES);
 
-  // Init PDM mic (DFRobot)
+  // Wi-Fi + MQTT
+  connectWiFi();
+  connectMQTT();
+
   i2s.setPinsPdmRx(PDM_CLK_PIN, PDM_DATA_PIN);
-
   if (!i2s.begin(I2S_MODE_PDM_RX, SAMPLE_RATE,
                  I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
-    Serial.println("ERROR: Failed to initialize I2S PDM RX");
+    Serial.println("ERROR: Failed to init I2S PDM RX");
     while (1) delay(100);
   }
 
-  Serial.println("I2S PDM RX OK. Recording 2s -> infer -> repeat");
+  Serial.println("Ready.");
 }
 
 void loop() {
-  size_t wav_size = 0;
+  mqttEnsureConnected();
 
-  // Record WAV (malloc'd buffer)
+  size_t wav_size = 0;
   uint8_t *wav_buffer = i2s.recordWAV(REC_TIME_SEC, &wav_size);
   if (!wav_buffer || wav_size <= WAV_HEADER_BYTES) {
-    Serial.println("ERROR: recordWAV failed / too small");
     if (wav_buffer) free(wav_buffer);
-    delay(200);
     return;
   }
 
-  // PCM bytes start after header
   uint8_t *pcm_bytes = wav_buffer + WAV_HEADER_BYTES;
   size_t pcm_bytes_len = wav_size - WAV_HEADER_BYTES;
 
-  // We read as uint16 (because raw values appear always positive)
   size_t needed_bytes = EI_WINDOW_SAMPLES * sizeof(uint16_t);
   if (pcm_bytes_len < needed_bytes) {
-    Serial.print("WARN: PCM too short. got=");
-    Serial.print(pcm_bytes_len);
-    Serial.print(" need=");
-    Serial.println(needed_bytes);
     free(wav_buffer);
-    delay(200);
     return;
   }
 
-  const uint16_t *u16_samples = (const uint16_t *)pcm_bytes;
+  const uint16_t *u16_samples = (const uint16_t*)pcm_bytes;
 
-  // Debug stats (optional but useful)
-  print_stats_u16("RAW(u16)", u16_samples, EI_WINDOW_SAMPLES);
-
-  // Preprocess into EI int16 buffer
+  // preprocess -> signed waveform
   preprocess_window_from_u16(u16_samples, ei_buffer, EI_WINDOW_SAMPLES, TARGET_PEAK, MAX_GAIN);
 
-  // Debug stats
-  print_stats_i16("PROC(i16)", ei_buffer, EI_WINDOW_SAMPLES);
+  // gate
+  float rms, zcr;
+  bool hive_ok = hive_present_gate(ei_buffer, EI_WINDOW_SAMPLES, rms, zcr);
 
-  // Build EI signal
+  Serial.print("gate rms="); Serial.print(rms, 4);
+  Serial.print(" zcr="); Serial.print(zcr, 4);
+  Serial.print(" -> "); Serial.println(hive_ok ? "HIVE" : "NOT_HIVE");
+
+  if (!hive_ok) {
+    push_vote(false);
+
+    // publish telemetry even if not hive (pn/ps = 0)
+    int votes = count_stress_votes();
+    mqttPublishTelemetry(rms, zcr, 0.0f, 0.0f, votes, hive_ok);
+
+    free(wav_buffer);
+    delay(10);
+    return;
+  }
+
+  // inference
   signal_t signal;
   signal.total_length = EI_WINDOW_SAMPLES;
   signal.get_data = &ei_get_data;
 
-  // Run inference
   ei_impulse_result_t result = {0};
   EI_IMPULSE_ERROR err = run_classifier(&signal, &result, false);
   if (err != EI_IMPULSE_OK) {
-    Serial.print("EI error: ");
-    Serial.println(err);
+    Serial.print("EI error: "); Serial.println(err);
     free(wav_buffer);
-    delay(200);
     return;
   }
 
-  Serial.println("---- BeeGuard inference ----");
-  for (size_t ix = 0; ix < EI_CLASSIFIER_LABEL_COUNT; ix++) {
-    Serial.print(result.classification[ix].label);
-    Serial.print(": ");
-    Serial.println(result.classification[ix].value, 3);
+  float p_normal = result.classification[0].value;
+  float p_stress = result.classification[1].value;
+
+  Serial.print("normal="); Serial.print(p_normal, 3);
+  Serial.print(" stress="); Serial.println(p_stress, 3);
+
+  bool stress_hit = (p_stress >= STRESS_THRESH);
+  push_vote(stress_hit);
+
+  int votes = count_stress_votes();
+  Serial.print("votes(stress) "); Serial.print(votes);
+  Serial.print("/"); Serial.print(VOTE_M);
+
+  // publish telemetry each window
+  mqttPublishTelemetry(rms, zcr, p_normal, p_stress, votes, hive_ok);
+
+  uint32_t now = millis();
+  bool cooldown_ok = (now - last_alert_ms) > ALERT_COOLDOWN_MS;
+
+  if (votes >= VOTE_N && cooldown_ok) {
+    Serial.println("  ==> ALERT: STRESS CONFIRMED ✅");
+    last_alert_ms = now;
+
+    // Step 4: publish alert
+    mqttPublishAlert(rms, zcr, p_stress, votes);
+  } else {
+    if (!cooldown_ok) Serial.println("  (cooldown)");
+    else Serial.println();
   }
-  Serial.println("----------------------------\n");
 
-  // Free WAV buffer
   free(wav_buffer);
-
-  // Small pause; recordWAV already blocks for 2s
-  delay(50);
+  delay(10);
 }
